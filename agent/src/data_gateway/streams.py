@@ -150,10 +150,14 @@ async def okx_feed(topic: Topic, publish: Callable):
         previous = 0
         while True:
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=20)
-            except asyncio.TimeoutError:
+                # Keep the read in the owning task: on Python 3.11 wait_for can
+                # lose cancellation when the child finishes in the same turn.
+                async with asyncio.timeout(20):
+                    raw = await ws.recv()
+            except TimeoutError:
                 await ws.send("ping")
-                raw = await asyncio.wait_for(ws.recv(), timeout=10)
+                async with asyncio.timeout(10):
+                    raw = await ws.recv()
             if raw == "pong":
                 continue
             message = json.loads(raw)
@@ -242,9 +246,10 @@ class StreamHub:
             if not channel.listeners:
                 del self.channels[topic.key]
                 channel.latest = None
-                channel.task.cancel()
-                tasks.append(channel.task)
-                channel.task = None
+                if channel.task is not None:
+                    channel.task.cancel()
+                    tasks.append(channel.task)
+                    channel.task = None
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
             tasks.clear()
@@ -394,7 +399,8 @@ class StreamHub:
                 if time.monotonic() - last_ws >= self.config.stream_snapshot_interval:
                     started = time.monotonic()
                     try:
-                        value = await asyncio.wait_for(self.snapshot_feed(topic), timeout=12)
+                        async with asyncio.timeout(12):
+                            value = await self.snapshot_feed(topic)
                         # A newer socket event may have arrived during the REST request.
                         if last_ws < started:
                             accept("snapshot", value)
@@ -437,8 +443,9 @@ class StreamHub:
             yield "retry: 3000\n\n"
             while not await disconnected():
                 try:
-                    values = await asyncio.wait_for(listener.take(), timeout=15)
-                except asyncio.TimeoutError:
+                    async with asyncio.timeout(15):
+                        values = await listener.take()
+                except TimeoutError:
                     yield ": heartbeat\n\n"
                     continue
                 for value in values:
