@@ -40,14 +40,19 @@ def _read(path):
 def _write(path, value):
     """Publish a whole JSON file with an atomic replace on the same filesystem."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as file:
-        staged = Path(file.name)
-        try:
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, delete=False, mode="w", encoding="utf-8"
+        ) as file:
+            staged = Path(file.name)
             file.write(_json(value) + "\n")
             file.flush()
             os.fsync(file.fileno())
-            os.replace(staged, path)
-        finally:
+        # Windows requires a closed handle for both replacement and cleanup.
+        os.replace(staged, path)
+    finally:
+        if staged is not None:
             staged.unlink(missing_ok=True)
 
 
