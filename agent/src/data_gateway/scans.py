@@ -116,6 +116,9 @@ class ScanQueue:
                     return
                 ready = None
                 now = time.monotonic()
+                # Keep the idle cleanup tick, but do not round a short retry up
+                # to a full second after a partial batch or early notification.
+                wake_at = now + 1.0
                 for job in self.jobs.values():
                     if job["state"] in {"queued", "running"} and job["waiting"]:
                         # Rotate delayed retries so a failed symbol cannot block
@@ -125,11 +128,12 @@ class ScanQueue:
                             if item[2] <= now:
                                 ready = job, item
                                 break
+                            wake_at = min(wake_at, item[2])
                             job["waiting"].append(item)
                     if ready:
                         break
                 if ready is None:
-                    self.condition.wait(timeout=1)
+                    self.condition.wait(timeout=max(0.0, wake_at - time.monotonic()))
                     continue
                 job, first = ready
                 items = [first]
@@ -158,6 +162,9 @@ class ScanQueue:
             except Exception as exc:
                 retry_after, error = self.gateway.config.cooldown, type(exc).__name__
             with self.condition:
+                # close() may have notified us while bars() ran outside the lock.
+                if self.closed:
+                    return
                 if job["state"] != "cancelled":
                     for code, attempt, _ in items:
                         if code in successes:
