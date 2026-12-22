@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import fcntl
 import io
 import json
 import subprocess
 import sys
 import tarfile
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from ..accounting import _request_counts
+from ..locking import exclusive_lock
 from ..run_arms import ArmResult, UnsettledUsage
 from ..snapshot import _json, _read, _write
 
@@ -308,14 +309,19 @@ def run_d1(live, snapshot: dict, prompt: str, meter) -> ArmResult:
     """
     from time import monotonic
 
+    # The pinned worker imports fcntl itself and must inherit the lock via pass_fds.
+    if sys.platform == "win32":
+        raise ValueError("The archived D1 worker requires a POSIX host")
     worktree = verify_d1_worktree(live.d1_worktree)
     maximum = meter.ceiling or live.reservations["D1"]
     root = Path(mkdtemp(prefix="d1-", dir=live.root))
     _write(root / "request.json", {
         "snapshot": snapshot, "prompt": prompt, **_request(live, maximum),
     })
-    with (root / "worker.lock").open("a") as lock, (root / "worker.log").open("w", encoding="utf-8") as log:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (
+        exclusive_lock(root / "worker.lock") as lock,
+        (root / "worker.log").open("w", encoding="utf-8") as log,
+    ):
         reservation = meter.reserve(maximum, run_id=root.name)
         process = subprocess.run(
             [sys.executable, "-IB", "-c", _WORKER, str(Path(__file__).parent.parent / "binding.py"), str(root)],
@@ -334,9 +340,9 @@ def _recover_d1(live, receipt, reservation, meter):
     root = live.root / run_id
     if not root.is_dir():
         raise UnsettledUsage(f"Missing archived D1 run {run_id}")
-    with (root / "worker.lock").open("a") as lock:
+    with ExitStack() as stack:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stack.enter_context(exclusive_lock(root / "worker.lock", blocking=False))
         except BlockingIOError as exc:
             raise UnsettledUsage(f"Archived D1 worker is still active at {run_id}") from exc
         return _reconcile_d1(live, root, reservation, meter, maximum=receipt["reserved"], settled="tokens" in receipt)
