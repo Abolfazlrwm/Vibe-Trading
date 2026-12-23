@@ -7,20 +7,9 @@ from pathlib import Path
 import stat
 from threading import RLock
 
-from src.research_lab.provenance import evidence_json
 from src.reports import backtest
-
-
-def _stat(value):
-    return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
-            value.st_mtime_ns, value.st_ctime_ns)
-
-
-def _info(path):
-    try:
-        return path.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return None
+from src.reports._fingerprint import fingerprint
+from src.research_lab.provenance import evidence_json
 
 
 _NAMES = {name.split("/", 1)[0] for name in backtest._METADATA}
@@ -30,12 +19,14 @@ _NAMES.update(("artifacts", "code", ".archived_backtest.json", "study.json"))
 def _snapshot(parent, dependencies=None):
     # Discover direct variants and collect metadata in the same directory pass.
     # Never descend into chat workspaces, logs or unrelated trees.
-    found = {".": _stat(parent.stat(follow_symlinks=False))}
+    found: dict[str, tuple | None] = {".": fingerprint(parent)}
     variants = []
 
     def record(name):
-        value = _info(parent / name)
-        found[name] = _stat(value) if value else None
+        try:
+            found[name] = fingerprint(parent / name)
+        except FileNotFoundError:
+            found[name] = None
 
     def scan(path, prefix):
         with os.scandir(path) as entries:
@@ -44,10 +35,12 @@ def _snapshot(parent, dependencies=None):
                     child = parent / entry.name
                     if (child / "run_card.json").is_file():
                         variants.append(entry.name)
-                        found[entry.name] = _stat(entry.stat(follow_symlinks=False))
+                        found[entry.name] = fingerprint(
+                            child, entry.stat(follow_symlinks=False)
+                        )
                 if entry.name in _NAMES:
                     info = entry.stat(follow_symlinks=False)
-                    found[prefix + entry.name] = _stat(info)
+                    found[prefix + entry.name] = fingerprint(entry.path, info)
                     if entry.name == "code" and stat.S_ISDIR(info.st_mode):
                         record(prefix + "code/signal_engine.py")
 
@@ -61,7 +54,8 @@ def _snapshot(parent, dependencies=None):
         prefixes.append("")
     for prefix in prefixes:
         artifacts = prefix + "artifacts"
-        if artifacts not in found or not stat.S_ISDIR(found[artifacts][2]):
+        directory_info = found.get(artifacts)
+        if directory_info is None or not stat.S_ISDIR(directory_info[2]):
             continue
         pending = [artifacts]
         while pending:
@@ -70,7 +64,7 @@ def _snapshot(parent, dependencies=None):
                 for entry in entries:
                     name = directory + "/" + entry.name
                     info = entry.stat(follow_symlinks=False)
-                    found[name] = _stat(info)
+                    found[name] = fingerprint(entry.path, info)
                     if stat.S_ISDIR(info.st_mode):
                         pending.append(name)
 
@@ -141,6 +135,7 @@ class MetadataIndex:
             current, rows = {}, []
             for number, parent in enumerate(parents):
                 old = previous.get(parent.name)
+                local_errors: set[str]
                 try:
                     before, dependencies, cacheable = _snapshot(parent, old[1] if old else None)
                     if old and old[0] == before:
