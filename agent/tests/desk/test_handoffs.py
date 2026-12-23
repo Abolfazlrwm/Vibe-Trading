@@ -49,6 +49,62 @@ def _calculation(source):
     return record, directory, data
 
 
+def test_nested_artifact_round_trips_through_portable_manifests(spaces) -> None:
+    from src.desk.handoffs import verify_exports
+
+    run, source, target = spaces
+    raw = b"value\n42\n"
+    (source / "reports").mkdir()
+    (source / "reports/result.csv").write_bytes(raw)
+    files = export_handoffs(source)
+    sealed = f"attempt-a/{sha256(raw).hexdigest()}/result.csv"
+    assert files[0]["archive"] == sealed
+    verify_exports(run, source.name, files)
+
+    binding = _binding(path="reports/result.csv", copy_to=None)
+    delivered = _deliver(spaces, binding, artifacts=files)
+    assert delivered[0]["path"] == "upstream/research/reports/result.csv"
+    assert (target / delivered[0]["path"]).read_bytes() == raw
+    assert _deliver(spaces, binding, artifacts=files) == delivered
+    assert export_handoffs(target) == []
+
+
+def test_published_computation_uses_a_portable_receipt_locator(spaces) -> None:
+    from datetime import datetime, timezone
+
+    from src.desk.evidence_capture import EvidenceCapture
+    from src.desk.ledger import FileEvidenceLedger
+
+    run, source, _ = spaces
+    grants = {"lead": True, source.name: True}
+    ledger = FileEvidenceLedger(
+        run / "desk", as_of=datetime.now(timezone.utc), node_grants=grants
+    )
+    capture = EvidenceCapture(ledger, grants)
+    directory = source.resolve() / "compute/receipts/example"
+    directory.mkdir(parents=True)
+    raw = b'{"var": 0.02}'
+    (directory / "metrics.json").write_bytes(raw)
+    receipt = {
+        "tool": "quantlib_call",
+        "status": "ok",
+        "outputs": {"metrics.json": sha256(raw).hexdigest()},
+    }
+    (directory / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    result = SimpleNamespace(
+        directory=directory, metrics={"var": 0.02}, parent_ids=frozenset()
+    )
+    key = capture.computation(source.name, "quantlib_call", result, capture.head)
+    assert key is not None
+    record = capture.records()[key]
+    locator = "nodes/attempt-a/compute/receipts/example/receipt.json"
+    assert record.locator == locator
+    assert record.execution_receipt is not None
+    assert record.execution_receipt.locator == locator
+    files = export_handoffs(source, records=[record])
+    assert files and all(entry["execution"]["path"] == locator for entry in files)
+
+
 def test_authored_file_copies_exactly_with_provenance_and_never_executes(spaces):
     _, source, target = spaces
     raw = b"# Research\nAn explicit result.\n"
@@ -100,10 +156,18 @@ def test_tampering_sealed_copy_and_consumer_existing_file_is_refused(spaces):
         _deliver(spaces)
 
 
-@pytest.mark.parametrize("binding", [
-    _binding(path="../outside.txt"), _binding(copy_to="../overwrite"), _binding(copy_to="/tmp/outside"),
-    _binding(path="thread.jsonl"), _binding(copy_to="state.json"), _binding(path="compute/*.json"),
-])
+@pytest.mark.parametrize(
+    "binding",
+    [
+        _binding(path="../outside.txt"),
+        _binding(copy_to="../overwrite"),
+        _binding(copy_to="/tmp/outside"),
+        _binding(copy_to=r"report\research.md"),
+        _binding(path="thread.jsonl"),
+        _binding(copy_to="state.json"),
+        _binding(path="compute/*.json"),
+    ],
+)
 def test_selections_cannot_escape_or_address_runtime_records(spaces, binding):
     _, source, _ = spaces
     (source / "research.md").write_text("note")
@@ -172,6 +236,7 @@ def test_successful_script_artifact_keeps_host_execution_record(spaces):
     export_handoffs(source)
     delivered = _deliver(spaces, _binding(path="result.json", copy_to="result.json", execution=True))
     assert delivered[0]["execution"]["call_id"] == "call1"
+    assert delivered[0]["execution"]["path"] == "nodes/attempt-a/thread.jsonl"
     assert (target / "result.json").read_bytes() == raw
 
 

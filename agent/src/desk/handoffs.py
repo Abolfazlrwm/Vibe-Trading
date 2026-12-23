@@ -91,9 +91,11 @@ def _execution_outputs(work: Path, records: Iterable, maximum: int) -> dict[str,
         ref = getattr(record, "execution_receipt", None)
         if ref is None or ref.node_id != work.name:
             continue
-        relative = Path(ref.locator)
+        # The host may have recorded a native Windows receipt locator. Serialize
+        # manifest paths as POSIX, without changing user-supplied selections.
+        relative = Path(ref.locator).as_posix()
         run = work.parent.parent
-        receipt_path = _inside(run, str(relative), exists=True)
+        receipt_path = _inside(run, relative, exists=True)
         if not receipt_path.resolve().is_relative_to((work / "compute/receipts").resolve()):
             raise ValueError("Execution receipt belongs to another role")
         raw = _bytes(receipt_path, maximum)
@@ -108,9 +110,15 @@ def _execution_outputs(work: Path, records: Iterable, maximum: int) -> dict[str,
             data = _bytes(_inside(receipt_path.parent, name, exists=True), maximum)
             if sha256(data).hexdigest() != digest:
                 raise ValueError("Computation artifact differs from its receipt")
-            proof = {"kind": "computation", "path": str(receipt_path.relative_to(run)), "sha256": ref.content_hash,
-                     "evidence_id": record.evidence_id, "snapshot_id": ref.snapshot_id,
-                     "output_path": name, "output_sha256": digest}
+            proof = {
+                "kind": "computation",
+                "path": relative,
+                "sha256": ref.content_hash,
+                "evidence_id": record.evidence_id,
+                "snapshot_id": ref.snapshot_id,
+                "output_path": name,
+                "output_sha256": digest,
+            }
             outputs.setdefault(name, []).append((data, proof))
     return outputs
 
@@ -152,9 +160,14 @@ def _script_outputs(work: Path, maximum: int) -> dict[str, dict]:
                 continue
             if sha256(data).hexdigest() != digest:
                 continue
-            outputs[path] = {"kind": "tool_result", "path": str(thread.relative_to(work.parent.parent)),
-                             "sha256": sha256(raw).hexdigest(), "call_id": key[1],
-                             "output_path": path, "output_sha256": digest}
+            outputs[path] = {
+                "kind": "tool_result",
+                "path": thread.relative_to(work.parent.parent).as_posix(),
+                "sha256": sha256(raw).hexdigest(),
+                "call_id": key[1],
+                "output_path": path,
+                "output_sha256": digest,
+            }
     return outputs
 
 
@@ -210,7 +223,7 @@ def export_handoffs(work: Path, *, records: Iterable = ()) -> list[dict]:
         candidate.setdefault(relative, (data, scripts.get(relative)))
     files = []
     stored = set()
-    for name, (data, proof) in sorted(candidate.items()):
+    for name, (data, execution) in sorted(candidate.items()):
         digest = sha256(data).hexdigest()
         if digest not in stored:
             if len(data) > maximum:
@@ -219,8 +232,15 @@ def export_handoffs(work: Path, *, records: Iterable = ()) -> list[dict]:
             stored.add(digest)
         target = _inside(archive, f"{work.name}/{digest}/{PurePosixPath(name).name}")
         _write(target, data)
-        files.append({"path": name, "archive": str(target.relative_to(archive)), "sha256": digest,
-                      "size": len(data), "execution": proof})
+        files.append(
+            {
+                "path": name,
+                "archive": target.relative_to(archive).as_posix(),
+                "sha256": digest,
+                "size": len(data),
+                "execution": execution,
+            }
+        )
     _write(index, json.dumps({"version": 1, "attempt_id": work.name, "files": files}, sort_keys=True).encode())
     return files
 
@@ -297,7 +317,8 @@ def deliver_handoffs(run_dir: Path, work: Path, handoffs: tuple[dict, ...], prev
             if selected == "*" and binding.get("copy_to"):
                 destination = str(PurePosixPath(destination) / entry["path"])
             target = _inside(work, destination)
-            prior = old_by_path.get(str(target.relative_to(work)))
+            relative = target.relative_to(work).as_posix()
+            prior = old_by_path.get(relative)
             if target.exists() and target.read_bytes() != content:
                 if (not prior or prior["source"] != binding["source"] or prior["attempt_id"] == attempt
                         or sha256(_bytes(target, get_env_config().swarm.swarm_handoff_max_file_bytes)).hexdigest()
@@ -307,9 +328,17 @@ def deliver_handoffs(run_dir: Path, work: Path, handoffs: tuple[dict, ...], prev
                 target.write_bytes(content)
             else:
                 _write(target, content)
-            delivered.append({"source": binding["source"], "attempt_id": attempt, "path": str(target.relative_to(work)),
-                              "original_path": entry["path"], "sha256": entry["sha256"], "size": len(content),
-                              "execution": proof})
+            delivered.append(
+                {
+                    "source": binding["source"],
+                    "attempt_id": attempt,
+                    "path": relative,
+                    "original_path": entry["path"],
+                    "sha256": entry["sha256"],
+                    "size": len(content),
+                    "execution": proof,
+                }
+            )
     if delivered:
         updated = {**old_by_path, **{entry["path"]: entry for entry in delivered}}
         delivery_index.parent.mkdir(parents=True, exist_ok=True)
