@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +15,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import yaml
+
+from .locking import exclusive_lock
 
 
 TASKS_PATH = Path(__file__).with_name("tasks.yaml")
@@ -39,14 +40,19 @@ def _read(path):
 def _write(path, value):
     """Publish a whole JSON file with an atomic replace on the same filesystem."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as file:
-        staged = Path(file.name)
-        try:
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, delete=False, mode="w", encoding="utf-8"
+        ) as file:
+            staged = Path(file.name)
             file.write(_json(value) + "\n")
             file.flush()
             os.fsync(file.fileno())
-            os.replace(staged, path)
-        finally:
+        # Windows requires a closed handle for both replacement and cleanup.
+        os.replace(staged, path)
+    finally:
+        if staged is not None:
             staged.unlink(missing_ok=True)
 
 
@@ -221,8 +227,7 @@ def freeze(root: Path, case: dict, fetcher) -> dict:
     """
     path = root / "evidence" / f"{case['id']}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_lock(path.with_suffix(".lock")):
         if path.exists():
             return read_snapshot(root, case)
         body = {"case": case, "evidence": fetcher(case)}
@@ -408,8 +413,7 @@ def _publish_pack(root, cases, collected):
     with tempfile.TemporaryDirectory(prefix=f".{root.name}.", dir=root.parent) as temporary:
         stage = Path(temporary) / root.name
         envelopes = [freeze(stage, case, lambda case: collected[case["id"]]) for case in cases]
-        with (root.parent / f".{root.name}.snapshot.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with exclusive_lock(root.parent / f".{root.name}.snapshot.lock"):
             if not root.exists():
                 stage.rename(root)
                 return envelopes

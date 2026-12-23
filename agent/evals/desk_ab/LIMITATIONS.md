@@ -4,6 +4,14 @@
 - AAPL coverage uses the primary documents for four cutoff-eligible 10-Qs and one 10-K. For long filings, the pack retains the financial statements and MD&A, covering Part I Items 1 and 2 for 10-Qs and Items 7 and 8 for 10-Ks. SEC date-only records become available at the following midnight in New York. The pack excludes consolidated financial statement series, current fundamentals and current profiles because those interfaces do not provide point-in-time values.
 - SPY is a benchmark ETF with price coverage. BTC-USDT and ETH-USDT have UTC daily and hourly spot bars in their registered windows. The pack excludes funding and open interest because the frozen spot tools lack the corresponding timestamped histories. Historical vendor revision logs for the bars were unavailable.
 
+## Offline evaluation on Windows
+
+Scripted rehearsals and snapshot writes use byte-range locks on Windows and
+`flock` on POSIX. A second run owner fails immediately; snapshot writers wait
+for one another. The frozen D1 baseline at `46d1e0808` still requires POSIX:
+its worker imports `fcntl` and inherits a lock file descriptor from the parent.
+Use a POSIX checkout for comparisons that require that archived implementation.
+
 ## Tool alignment
 
 Classic Swarm (S) is available only in archived results. The reader in `archive/classic.py` recovers saved reports and accounts for recorded usage. The separate D1 baseline uses `archive/d1.py` and a detached checkout prepared with `archive/setup_d1_worktree.sh`. Reproducing a Classic run requires its original revision. The historical S arm replayed the classic preset whitelist plus the explicit SEC and news grants in `tasks.yaml`. Its effective tool names appear in `worker_frozen_tools` events. D1 imports the runner from a detached worktree at `46d1e0808`, including its old planner, collect and refetch behavior. D2 offers archived handlers to the lead and each delegated step, with the step's role and mode defining its tool access. A works from the same compiled manual and archive with one agent and no delegation tool. The archive limits the data available across these workflows.

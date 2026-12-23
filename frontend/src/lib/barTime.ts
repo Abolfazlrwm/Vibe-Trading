@@ -85,6 +85,15 @@ export function formatBarTime(value: string, mode: BarTimeMode, timeZone?: strin
   if (mode === "exchange") return `${date} ${clock} ${offsetLabel(offset)}`;
   const ms = barInstant(text);
   if (ms === null) return text;
+  const instant = new Date(ms);
+  // Charts normally use the browser clock. Read its local fields directly:
+  // no per-tick formatter, and no cached zone to go stale after a zone change.
+  // Keep Intl's year-of-era handling for dates before year 1.
+  if (timeZone === undefined && instant.getFullYear() > 0) {
+    const two = (n: number) => String(n).padStart(2, "0");
+    const day = `${instant.getFullYear()}-${two(instant.getMonth() + 1)}-${two(instant.getDate())}`;
+    return `${day} ${two(instant.getHours())}:${two(instant.getMinutes())}`;
+  }
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone,
     year: "numeric",
@@ -93,7 +102,7 @@ export function formatBarTime(value: string, mode: BarTimeMode, timeZone?: strin
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
-  }).formatToParts(new Date(ms));
+  }).formatToParts(instant);
   const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
   return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}`;
 }

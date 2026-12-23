@@ -359,9 +359,14 @@ class EvidenceCapture:
                 return None
             short_id = f"E{self.count + 1}"
             ref = ArtifactRef(
-                node_id=owner, port="execution_receipt", schema="compute_receipt/v1", revision=1,
+                node_id=owner,
+                port="execution_receipt",
+                schema="compute_receipt/v1",
+                revision=1,
                 # The compute runner resolves the run root (e.g. /tmp on macOS).
-                locator=str(receipt_path.relative_to(self.ledger.run_dir.parent.resolve())),
+                locator=receipt_path.relative_to(
+                    self.ledger.run_dir.parent.resolve()
+                ).as_posix(),
                 snapshot_id=snapshot_id,
                 content_hash="",
             )

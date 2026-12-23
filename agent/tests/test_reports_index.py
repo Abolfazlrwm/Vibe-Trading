@@ -240,7 +240,7 @@ def test_index_retries_transient_metadata_reads_without_file_changes(runs, monke
     (report / "req.json").write_text('{"prompt":"Original question"}')
     target = report / relative
     original = Path.open
-    failed = []
+    failed: list[Path] = []
 
     def open_file(path, *args, **kwargs):
         if path == target and not failed:
@@ -279,3 +279,98 @@ def test_index_tracks_manifest_dependencies_outside_artifact_tree(runs):
     evidence.write_bytes(b"original")
     repaired = catalog.catalog(source="backtest", root=runs)
     assert repaired["total"] == 1 and repaired["errors"] == []
+
+
+def _replace_preserving_mtime(path, old: bytes, new: bytes) -> None:
+    import os
+
+    before = path.stat()
+    content = path.read_bytes()
+    assert old in content and len(old) == len(new)
+    path.write_bytes(content.replace(old, new))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+@pytest.mark.parametrize("change_card", [False, True])
+def test_off_page_cache_tracks_rewrites_of_declared_inputs(runs, change_card) -> None:
+    from src.reports import backtest
+
+    path = _run(runs, "revised")
+    evidence = path / "snapshot.csv"
+    evidence.write_bytes(b"v1")
+    digest = hashlib.sha256(b"v1").hexdigest()
+    entry = {"path": evidence.name, "sha256": digest}
+    card = path / "run_card.json"
+    card.write_text(json.dumps({"artifacts": [entry]}), encoding="utf-8")
+    assert backtest.verify_manifest(path, count_index=0) == 1
+
+    if change_card:
+        revised = hashlib.sha256(b"v2").hexdigest()
+        _replace_preserving_mtime(card, digest.encode(), revised.encode())
+    else:
+        _replace_preserving_mtime(evidence, b"v1", b"v2")
+    with pytest.raises(ValueError, match="artifacts missing or changed"):
+        backtest.verify_manifest(path, count_index=0)
+
+
+def test_same_size_prompt_edit_updates_warm_search(runs) -> None:
+    from src.reports import catalog
+
+    run = _run(runs, "edited")
+    request = run / "req.json"
+    request.write_text('{"prompt":"growth"}', encoding="utf-8")
+    assert catalog.catalog(root=runs, source="backtest", search="growth")["total"] == 1
+    _replace_preserving_mtime(request, b"growth", b"income")
+    result = catalog.catalog(root=runs, source="backtest", search="income")
+    assert result["total"] == 1 and result["errors"] == []
+    assert result["items"][0]["prompt"] == "income"
+
+
+def test_same_size_metrics_edit_refreshes_rank_before_pagination(runs) -> None:
+    from src.reports import catalog
+
+    run = _run(runs, "edited", "total_return,sharpe\n0.1,1\n")
+    _run(runs, "steady", "total_return,sharpe\n0.5,1\n")
+    query = dict(root=runs, source="backtest", order="return_desc", limit=1)
+    assert catalog.catalog(**query)["items"][0]["run_id"] == "steady"
+    _replace_preserving_mtime(run / "artifacts/metrics.csv", b"0.1", b"0.9")
+    result = catalog.catalog(**query)
+    assert result["total"] == 2 and result["errors"] == []
+    assert result["items"][0]["run_id"] == "edited"
+
+
+def test_revision_falls_back_to_content_without_a_file_usn(
+    tmp_path, monkeypatch
+) -> None:
+    from src.reports import _fingerprint
+
+    path = tmp_path / "input.csv"
+    path.write_bytes(b"old")
+    monkeypatch.setattr(_fingerprint, "_file_usn", lambda stream: None)
+    original = _fingerprint._revision(path)
+    assert original == _fingerprint._revision(path)
+    _replace_preserving_mtime(path, b"old", b"new")
+    assert original != _fingerprint._revision(path)
+
+
+def test_known_file_usn_needs_no_content_read(tmp_path, monkeypatch) -> None:
+    from src.reports import _fingerprint
+
+    path = tmp_path / "input.csv"
+    path.write_bytes(b"unchanged")
+    monkeypatch.setattr(_fingerprint, "_file_usn", lambda stream: 42)
+    assert _fingerprint._revision(path) == 42
+    path.unlink()  # The metadata query must not leave a Windows handle open.
+
+
+def test_only_complete_supported_file_revision_records_are_usable() -> None:
+    from struct import pack
+
+    from src.reports._fingerprint import _parse_usn
+
+    record = pack("<IHHQQq28x", 60, 2, 0, 1, 2, 1234)
+    assert _parse_usn(record) == 1234
+    assert _parse_usn(record[:32]) is None
+    assert _parse_usn(pack("<IHHQQq28x", 64, 2, 0, 1, 2, 1234)) is None
+    assert _parse_usn(pack("<IHHQQq28x", 60, 3, 0, 1, 2, 1234)) is None
+    assert _parse_usn(pack("<IHHQQq28x", 60, 2, 0, 1, 2, 0)) is None

@@ -4,11 +4,19 @@ from collections import OrderedDict
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 from .config import Config
+
+
+class _MemoryEntry(NamedTuple):
+    # Preserve the acquisition time across reads without decoding every chain
+    # when enforcing the idle and expiry limits.
+    raw: bytes
+    stored_at: float
 
 
 class Cache:
@@ -16,7 +24,7 @@ class Cache:
 
     def __init__(self, config: Config):
         self.config = config
-        self.memory: OrderedDict[str, bytes] = OrderedDict()
+        self.memory: OrderedDict[str, _MemoryEntry] = OrderedDict()
         self.memory_size = 0
         self.last_access: dict[str, float] = {}
         self.lock = threading.RLock()
@@ -49,23 +57,27 @@ class Cache:
                 else:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-    def _remember(self, key: str, raw: bytes):
+    def _remember(self, key: str, raw: bytes, stored_at: float) -> None:
         old = self.memory.pop(key, None)
         self.last_access.pop(key, None)
-        self.memory_size -= len(old) if old else 0
+        self.memory_size -= len(old.raw) if old else 0
         if len(raw) <= self.config.memory_bytes:
-            self.memory[key] = raw
+            self.memory[key] = _MemoryEntry(raw, stored_at)
             self.last_access[key] = time.monotonic()
             self.memory_size += len(raw)
         while self.memory and (self.memory_size > self.config.memory_bytes or len(self.memory) > self.config.entries):
             removed, value = self.memory.popitem(last=False)
             self.last_access.pop(removed, None)
-            self.memory_size -= len(value)
+            self.memory_size -= len(value.raw)
 
-    def _prune(self, reserve: int = 0):
+    def _prune(self, reserve: int = 0, *, replacing: Path | None = None) -> None:
         now = time.time()
         files = []
         for path in self.directory.glob("*.json"):
+            # The reservation already accounts for the replacement. Keep the
+            # old version visible to lock-free readers until os.replace succeeds.
+            if path == replacing:
+                continue
             stat = path.stat()
             # Expiry is based on write time, never extended by a cache read.
             if now - stat.st_mtime > self.config.stale_ttl or stat.st_size > self.config.entry_bytes:
@@ -85,18 +97,18 @@ class Cache:
             path.unlink(missing_ok=True)
         self.prune_memory()
 
-    def prune_memory(self):
+    def prune_memory(self) -> None:
         """Reclaim idle/expired RAM even when the disk cache is unavailable."""
         with self.lock:
             wall, monotonic = time.time(), time.monotonic()
-            for key, raw in list(self.memory.items()):
+            for key, entry in list(self.memory.items()):
                 if (
                     monotonic - self.last_access[key] >= self.config.memory_idle
-                    or wall - json.loads(raw)["stored_at"] > self.config.stale_ttl
+                    or wall - entry.stored_at > self.config.stale_ttl
                 ):
                     del self.memory[key]
                     self.last_access.pop(key, None)
-                    self.memory_size -= len(raw)
+                    self.memory_size -= len(entry.raw)
 
     def prune(self):
         """Reclaim expired entries and enforce disk and memory budgets."""
@@ -107,8 +119,10 @@ class Cache:
     def get(self, key: str) -> dict[str, Any] | None:
         """Return an unshared parsed copy with its original acquisition time."""
         with self.lock:
-            raw = self.memory.get(key)
-            if raw is None:
+            cached = self.memory.get(key)
+            if cached is not None:
+                raw = cached.raw
+            else:
                 path = self.directory / (key + ".json")
                 try:
                     with path.open("rb") as handle:
@@ -121,27 +135,36 @@ class Cache:
                 entry = json.loads(raw)
                 if time.time() - entry["stored_at"] > self.config.stale_ttl:
                     return None
-                self._remember(key, raw)
+                self._remember(key, raw, entry["stored_at"])
                 return entry
             except (ValueError, KeyError, TypeError):
                 return None
 
     def put(self, key: str, payload: dict[str, Any]):
         """Cache one successful result, evicting before the atomic disk write."""
-        entry = {"stored_at": time.time(), "payload": payload}
+        stored_at = time.time()
+        entry = {"stored_at": stored_at, "payload": payload}
         raw = json.dumps(entry, allow_nan=False, separators=(",", ":")).encode()
         if len(raw) > self.config.entry_bytes:
             return
         with self.lock, self.disk_lock():
-            self._remember(key, raw)
+            self._remember(key, raw, stored_at)
             destination = self.directory / (key + ".json")
-            destination.unlink(missing_ok=True)
-            self._prune(len(raw))
-            if len(raw) <= self.config.disk_bytes:
-                temporary = self.directory / (key + ".tmp")
+            if len(raw) > self.config.disk_bytes:
+                # Retire this key's obsolete disk entry without reserving space
+                # for a memory-only response or evicting other symbols for it.
+                destination.unlink(missing_ok=True)
+                self._prune()
+                return
+
+            self._prune(len(raw), replacing=destination)
+            temporary = self.directory / (key + ".tmp")
+            try:
                 with temporary.open("wb") as handle:
                     handle.write(raw)
                 os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def stats(self):
         """Report actual disk and RAM occupancy without quote contents."""

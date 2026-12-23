@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
@@ -13,6 +12,7 @@ from typing import Protocol
 
 import yaml
 
+from .locking import exclusive_lock
 from .recompute import report_instruction
 from .snapshot import (
     PACK_ACQUISITION, TASKS_PATH, _decimal, _digest, _json, _read, _write, load_plan, read_snapshot, run_path,
@@ -355,8 +355,7 @@ def run_wave(root, cases, wave_limits, runner: ArmRunner, *, provider, model, cu
             or not all(isinstance(value, str) and value.strip() for value in (provider, model, currency))):
         raise ValueError("Invalid wave schedule, token caps, or model identity")
     root.mkdir(parents=True, exist_ok=True)
-    with (root / "run.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with exclusive_lock(root / "run.lock", blocking=False):
         return _run(root, cases, limits, runner, [provider, model, currency], wave, arms=arms)
 
 
@@ -623,8 +622,7 @@ def _confirmed(root, cases, limits, wave, reservations, *, arms=ARMS, d1_worktre
         d1_worktree = verify_d1_worktree(d1_worktree)
     live = LiveExperiment(root, reservations, d1_worktree=d1_worktree, cases=cases)
     caps = {str(number): limit for number, limit in limits.items()}
-    with (root / "run.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with exclusive_lock(root / "run.lock", blocking=False):
         resume_sources = None
         if resume_source_baseline is not None:
             if not (root / "state.json").is_file():

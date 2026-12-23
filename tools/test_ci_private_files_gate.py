@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -36,7 +38,7 @@ def repo(tmp_path: Path) -> Path:
     "MEMORY.md",
     "nested/CODEX_MEMORY.md",
     "NOTES.md",
-    "docs/notes with spaces\nand newline.md",
+    "docs/notes with spaces.md",
 ])
 def test_force_added_internal_documents_fail(repo: Path, name: str, capsys) -> None:
     path = repo / name
@@ -48,6 +50,31 @@ def test_force_added_internal_documents_fail(repo: Path, name: str, capsys) -> N
     output = capsys.readouterr().out
     assert ascii(name) in output
     assert "private content" not in output
+
+
+@pytest.mark.parametrize("separator", ["\n", "\t"])
+def test_control_characters_are_escaped_in_diagnostics(
+    repo: Path, separator: str, capsys
+) -> None:
+    name = f"docs/notes with spaces{separator}and more.md"
+    if sys.platform == "win32":
+        # Neither the Windows filesystem nor Git for Windows accepts these
+        # names. Supply the same NUL-delimited index that POSIX Git returns.
+        with patch("ci_private_files_gate.subprocess") as git:
+            git.run.return_value.stdout = f".gitignore\0{name}\0".encode()
+            assert main(repo) == 1
+            assert "-z" in git.run.call_args.args[0]
+    else:
+        (repo / "docs").mkdir()
+        (repo / name).write_text("private content", encoding="utf-8")
+        _git(repo, "add", "-f", "--", name)
+        assert main(repo) == 1
+
+    output = capsys.readouterr().out
+    assert ascii(name) in output
+    assert name not in output
+    assert "private content" not in output
+    assert ".gitignore" not in output
 
 
 def test_public_docs_and_ignored_local_notes_pass(repo: Path) -> None:

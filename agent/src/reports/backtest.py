@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 from backtest.run_card import is_sector_cache
+from src.reports._fingerprint import fingerprint
 from src.research_lab.provenance import evidence_json
 from src.session.input_rules import SAFE_ID_RE
 from src.ui_services import load_csv_records, load_json_file, load_run_context
@@ -207,10 +208,7 @@ def verify_manifest(path: Path, *, count_index: int | None = None) -> int:
     if not file.is_file():
         return 0
     if count_index is not None:
-        info = file.stat()
-        digest, card = _manifest_metadata(file, (
-            info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
-        ))
+        digest, card = _manifest_metadata(file, fingerprint(file))
     else:
         raw = file.read_bytes()
         card = evidence_json(raw)
@@ -225,8 +223,7 @@ def verify_manifest(path: Path, *, count_index: int | None = None) -> int:
         for item in entries:
             if not isinstance(item, dict):
                 raise ValueError("Invalid manifest entry")
-            stat = _file(path, item.get("path")).stat()
-            stats.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+            stats.append(fingerprint(_file(path, item.get("path"))))
         return _verified_for_count(path, (digest, tuple(stats)))
     return check_artifacts(path, card)
 

@@ -12,6 +12,30 @@ describe("formatBarTime", () => {
     expect(formatBarTime(usOpen, "local", "Asia/Shanghai")).toBe("2026-01-05 22:30");
   });
 
+  it("does not construct a formatter for every local chart label", () => {
+    const formatter = vi.spyOn(Intl, "DateTimeFormat");
+    try {
+      formatBarTime(aShareOpen, "local");
+      formatBarTime(usOpen, "local");
+      expect(formatter).not.toHaveBeenCalled();
+    } finally {
+      formatter.mockRestore();
+    }
+  });
+
+  it.each([
+    "2026-01-01T00:00:00Z",
+    "2026-01-05 09:15:00+0530",
+    "2026-03-08T06:59:59Z",
+    "2026-03-08T07:00:00Z",
+    "2026-11-01T05:30:00Z",
+    "2026-11-01T06:30:00Z",
+    "0000-01-01T00:15:00Z",
+  ])("matches the explicitly selected browser zone for %s", (value) => {
+    const zone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    expect(formatBarTime(value, "local")).toBe(formatBarTime(value, "local", zone));
+  });
+
   it("keeps the exchange wall clock and names its offset in exchange mode", () => {
     expect(formatBarTime(aShareOpen, "exchange")).toBe("2026-01-05 09:30 UTC+8");
     expect(formatBarTime(usOpen, "exchange")).toBe("2026-01-05 09:30 UTC-5");

@@ -1,12 +1,15 @@
 """Public WebSocket lifetime adapter; no market or trading behavior changes."""
 
+import asyncio
+from contextlib import suppress
 import logging
 from websockets.asyncio.client import ClientConnection
 
 
-def release_error_frames(error):
+def release_error_frames(error: BaseException | None) -> None:
     """Drop closed transport frames while preserving error type, text and causes."""
-    pending, seen = [error], set()
+    pending = [error]
+    seen: set[int] = set()
     while pending and len(seen) < 32:
         item = pending.pop()
         if not isinstance(item, BaseException) or id(item) in seen:
@@ -24,7 +27,7 @@ class PublicConnection(ClientConnection):
         super().__init__(protocol, **kwargs)
         self.logger = protocol.logger = logging.LoggerAdapter(logger, {"websocket_id": str(self.id)})
 
-    def connection_lost(self, exc):
+    def connection_lost(self, exc: Exception | None) -> None:
         # The SDK records parser EOFError with a traceback whose f_back points
         # at this callback. That retains connection -> TLS transport -> buffers
         # after an abort. Preserve its diagnostic identity, not its dead frames.
@@ -39,3 +42,11 @@ class PublicConnection(ClientConnection):
                 getattr(self, "connection_exc", None),
             ):
                 release_error_frames(error)
+
+            # A Windows proactor transport can still point at this client after
+            # close. Drop that edge, not the client's transport: queued reads
+            # may still need it. TLS may have already detached the protocol.
+            # Some transports reject protocol changes once closed.
+            with suppress(NotImplementedError, RuntimeError):
+                if self.transport.get_protocol() is self:
+                    self.transport.set_protocol(asyncio.Protocol())
